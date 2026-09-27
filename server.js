@@ -6605,14 +6605,40 @@ function publicCallActions(actions = []) {
 async function notifyHelux(call) {
   if (!call) return;
 
-  try {
-    const attempts = await getAttemptsForCall(call.call_id);
-    const resultPayload = {
+  const attempts = await getAttemptsForCall(call.call_id);
+  const readinessScore = Number(
+    call.payload?.readiness_score ?? call.result?.readiness_score
+  );
+  const creditScore = Number(
+    call.result?.estimated_credit_score ?? call.result?.credit_score
+  );
+  const householdIncome = Number(call.result?.annual_household_income);
+  const taxHistory = normalizeMondayKey(
+    call.result?.two_year_tax_filing_status ?? call.result?.tax_return_status
+  );
+  const employmentHistory = normalizeMondayKey(
+    call.result?.two_year_employment_history ?? call.result?.job_history
+  );
+  const derivedQualified =
+    creditScore >= 640 &&
+    householdIncome >= 70000 &&
+    ["yes", "true", "filed2years", "2yearsfiled"].includes(taxHistory) &&
+    ["yes", "true", "employed2years", "switchedjobscontinuous2years"].includes(
+      employmentHistory
+    );
+  const qualification = Number.isFinite(readinessScore)
+    ? readinessScore === 100
+      ? "qualified"
+      : "unqualified"
+    : derivedQualified
+      ? "qualified"
+      : "unqualified";
+  const resultPayload = {
         direction: "inbound",
-        qualification:
-          Number(call.payload?.readiness_score) === 100 ? "qualified" : "unqualified",
-        phone: call.phone || call.payload?.phone,
-        email: call.payload?.email,
+        qualification,
+        phone:
+          call.result?.phone_number || call.phone || call.payload?.phone,
+        email: call.result?.email || call.payload?.email,
         time_zone: call.timezone,
         case_id: call.case_id,
         lead_id: call.lead_id,
@@ -6658,6 +6684,8 @@ async function notifyHelux(call) {
           voice: OPENAI_VOICE
         }
       };
+
+  try {
     const response = await fetch(`${HELUX_BASE_URL}${HELUX_RESULTS_PATH}`, {
       method: "POST",
       headers: {
@@ -6720,7 +6748,12 @@ async function notifyHelux(call) {
         )}`
       );
     }
-    if (CRM_RESULTS_URL) {
+  } catch (error) {
+    console.error("HELUX result callback failed:", error.message);
+  }
+
+  if (CRM_RESULTS_URL) {
+    try {
       const crmBody = JSON.stringify({ ...resultPayload, transcript: undefined, transcript_count: Array.isArray(resultPayload.transcript) ? resultPayload.transcript.length : 0 });
       const crmTimestamp = Date.now().toString();
       const crmSignature = createHmac("sha256", HELUX_API_KEY).update(`${crmTimestamp}.${crmBody}`).digest("hex");
@@ -6729,10 +6762,24 @@ async function notifyHelux(call) {
         headers: { "Content-Type": "application/json", "x-helux-timestamp": crmTimestamp, "x-helux-signature": `sha256=${crmSignature}` },
         body: crmBody
       });
-      if (!crmResponse.ok) console.error(`CRM result callback failed with ${crmResponse.status}: ${(await crmResponse.text()).slice(0, 500)}`);
+      const crmResponseBody = await crmResponse.text();
+      if (!crmResponse.ok) {
+        console.error(`CRM result callback failed with ${crmResponse.status}: ${crmResponseBody.slice(0, 500)}`);
+      } else {
+        await mergeCallResult(call.call_id, {
+          crm_notified_at: new Date().toISOString(),
+          crm_result_status: "saved"
+        });
+        console.log(JSON.stringify({
+          event: "crm_result_saved",
+          call_id: call.call_id,
+          direction: "inbound",
+          qualification
+        }));
+      }
+    } catch (error) {
+      console.error("CRM result callback failed:", error.message);
     }
-  } catch (error) {
-    console.error("HELUX result callback failed:", error.message);
   }
 }
 
@@ -9176,6 +9223,14 @@ mediaServer.on("connection", (twilioSocket) => {
   let pendingCustomerTranscripts = [];
   let customerSpeaking = false;
   let customerTurnBeganWhileAssistantSpeaking = false;
+  let crmNotificationQueued = false;
+
+  async function notifyInboundCrmOnce() {
+    if (!call || crmNotificationQueued) return;
+    crmNotificationQueued = true;
+    const latestCall = (await getCallById(call.call_id)) || call;
+    await notifyHelux(latestCall);
+  }
   let pendingTranscriptWasWhileAssistantSpeaking = false;
   let awaitingCustomerResponse = false;
   let pendingQuestionType = null;
@@ -10164,6 +10219,8 @@ return true;
           error: cleanText(error.message, 300)
         });
       }
+        call = (await getCallById(call.call_id)) || call;
+        void notifyInboundCrmOnce();
         beginNormalCallTermination(name);
         normalCompletionRecorded = true;
       } finally {
@@ -10823,6 +10880,7 @@ return true;
         ) {
           try {
             await persistBeforeInboundMediaRelease("twilio_media_stop");
+            await notifyInboundCrmOnce();
           } catch (error) {
             inboundLog("[INBOUND]", "media_disconnect_persistence_failed", {
               call_id: call.call_id,
@@ -10877,6 +10935,7 @@ return true;
     ) {
       try {
         await persistBeforeInboundMediaRelease("twilio_socket_close");
+        await notifyInboundCrmOnce();
       } catch (error) {
         inboundLog("[INBOUND]", "media_disconnect_persistence_failed", {
           call_id: call.call_id,
