@@ -5,6 +5,8 @@ const { Pool } = require("pg");
 const twilio = require("twilio");
 const WebSocket = require("ws");
 const { WebSocketServer } = WebSocket;
+const { requestsDougTransfer, dougTransferNumber, inDougBusinessHours, dialDoug,
+  transferStatus, finishTransfer, CALLBACK_LINE } = require("./doug-transfer");
 const {
   buildInboundMondayUpdateValues,
   KeyedSerialQueue,
@@ -1269,7 +1271,9 @@ ADDITIVE CONVERSATION STRATEGY V2.0
 - Sound warm, professional, patient, knowledgeable, encouraging, and helpful. Never sound rushed, robotic, overly excited, pushy, or salesy.
 
 INTENT ROUTING
-- Use the exact approved opening below.
+- Use the exact approved opening below only for incoming calls.
+- When the caller asks for Doug, a live person, or a handoff, stop intake and let the call server handle it. Never refuse the request or repeat an intake question in response.
+- After giving a question or instruction, wait for the caller. Do not repeat the same line in the same turn.
 - After the caller first responds to the opening, collect the city and state where they would like to purchase before classifying intent or answering the caller's initial question.
 - After the city and state are saved, ask the routing question exactly once:
 "Excellent. To make sure we head in the right direction, tell me which best describes why you're calling today: you've already started the Readiness Assessment, you'd like to know how to get started, you'd like to know if you qualify or how much assistance may be available, or something else?"
@@ -4486,9 +4490,9 @@ function buildInboundCompletionSummary(call, completionStatus, sourceSummary) {
   const terminalSummary = normalCompletion
     ? "Completed normally"
     : `Disconnected (${cleanText(completionStatus || call?.status, 50) || "unknown"})`;
-  const specialistHandoff = result.transferred_to_outbound === true
-    ? "Requested"
-    : "Not requested";
+  const specialistHandoff = result.doug_handoff_requested
+    ? `Requested Doug (${result.doug_transfer_status || "requested"})`
+    : result.transferred_to_outbound === true ? "Requested" : "Not requested";
   const reason = cleanText(
     result.reason_for_call || result.inbound_intent || call?.intent,
     200
@@ -6515,6 +6519,7 @@ async function updateCallStatus(callId, status, extra = {}) {
 
 function publicCallResult(result = {}) {
   const fields = [
+    "doug_handoff_requested", "doug_transfer_status", "doug_transfer_leg_sid", "doug_transfer_seconds",
     "inbound_intent",
     "first_name",
     "last_name",
@@ -8448,6 +8453,8 @@ app.get("/health", async (req, res) => {
       status: "healthy",
       service: "helux-ai-inbound-calls",
       mode: "inbound-demo",
+      doug_handoff_revision: "20261202-v1",
+      doug_handoff_configured: Boolean(dougTransferNumber(process.env.DOUG_TRANSFER_PHONE_NUMBER, TWILIO_FROM_NUMBER)),
       outbound_calls_enabled: false,
       monday_connected: inboundMondayConnectionHealthy,
       database_connected: true,
@@ -9105,6 +9112,28 @@ app.post("/api/v1/twilio/sms-status", async (req, res, next) => {
   }
 });
 
+app.post("/api/v1/twilio/doug-transfer", async (req, res, next) => {
+  try {
+    if (!twilio.validateRequest(TWILIO_AUTH_TOKEN, req.get("x-twilio-signature") || "",
+      PUBLIC_BASE_URL + req.originalUrl, req.body)) return res.sendStatus(403);
+    const call = await validateCallToken(cleanText(req.query.call_id, 100), cleanText(req.query.token, 160));
+    if (!call?.result?.doug_handoff_requested || req.body.CallSid !== call.twilio_call_sid) {
+      return res.sendStatus(403);
+    }
+    const result = transferStatus(req.body);
+    await mergeCallResult(call.call_id, {
+      doug_transfer_status: result.status, doug_transfer_leg_sid: result.leg_sid,
+      doug_transfer_seconds: result.duration_seconds
+    });
+    const summary = buildInboundCompletionSummary(await getCallById(call.call_id), "completed");
+    await pool.query("UPDATE ai_calls SET summary=$2, updated_at=NOW() WHERE call_id=$1", [call.call_id, summary]);
+    res.type("text/xml").send(finishTransfer(new twilio.twiml.VoiceResponse(), result, TWILIO_FROM_NUMBER));
+    void notifyHelux(await getCallById(call.call_id));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/api/v1/twilio/status", async (req, res, next) => {
   try {
     const callId = cleanText(req.query.call_id, 100);
@@ -9246,6 +9275,12 @@ mediaServer.on("connection", (twilioSocket) => {
   let suspendedQuestionState = null;
   let complianceRecoveryActive = false;
   let disconnectPersistencePromise = null;
+  let dougHandoffPending = false;
+  let dougMediaRedirecting = false;
+  let dougHandoffAttempted = false;
+  let lastResponseInstruction = "";
+  let lastResponseAtTurn = -1;
+  let customerTurn = 0;
   const handledToolCalls = new Set();
   const handledUserTurns = new Set();
   const pendingMarkNames = new Set();
@@ -9451,10 +9486,13 @@ mediaServer.on("connection", (twilioSocket) => {
     if (awaitingCustomerResponse && options.allowWhileAwaiting !== true) {
       return false;
     }
+    if (dougMediaRedirecting) return false;
     if (assistantResponseActive || responseCreatePending) {
       if (options.queueIfBusy === true) queuedResponseOptions = { ...options };
       return false;
     }
+    const instruction = String(options.response?.instructions || "").trim();
+    if (instruction && lastResponseAtTurn === customerTurn && instruction === lastResponseInstruction) return false;
     responseCreatePending = true;
     assistantResponseFinished = false;
     activeResponseRequestOptions = {
@@ -9477,6 +9515,8 @@ if (!sendToOpenAI(event)) {
   return false;
 }
 
+lastResponseAtTurn = customerTurn;
+lastResponseInstruction = instruction;
 return true;
 }
   function currentQuestionState() {
@@ -9565,7 +9605,43 @@ return true;
     transcript,
     beganWhileAssistantSpeaking = false
   ) {
-    if (currentCallIsTerminal()) return;
+    if (currentCallIsTerminal() || dougHandoffPending || dougMediaRedirecting) return;
+    customerTurn++;
+    if (requestsDougTransfer(transcript)) {
+      if (dougHandoffAttempted) return;
+      dougHandoffAttempted = true;
+      dougHandoffPending = true;
+      try {
+        const target = dougTransferNumber(process.env.DOUG_TRANSFER_PHONE_NUMBER, TWILIO_FROM_NUMBER, call.phone);
+        const status = !inDougBusinessHours() ? "outside_hours" : !target ? "unavailable" : "dialing";
+        await mergeCallResult(call.call_id, {doug_handoff_requested:true,
+          doug_handoff_requested_at:new Date().toISOString(),doug_transfer_status:status});
+        await pool.query("UPDATE ai_calls SET outcome='specialist_handoff', next_action=$2 WHERE call_id=$1",
+          [call.call_id, "Follow up on caller's request to speak with Doug"]);
+        if (status === "dialing" && call.twilio_call_sid) {
+          const action = new URL("/api/v1/twilio/doug-transfer", PUBLIC_BASE_URL);
+          action.search = new URLSearchParams({call_id:call.call_id, token:call.stream_token}).toString();
+          await stopAssistantForCustomer();
+          stopCurrentCallAutomation();
+          dougMediaRedirecting = true;
+          try {
+            await twilioClient.calls(call.twilio_call_sid).update({
+              twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href})
+            });
+            return;
+          } catch {
+            dougMediaRedirecting = false;
+            await mergeCallResult(call.call_id, {doug_transfer_status:"failed"});
+          }
+        }
+        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,response:{
+          instructions:`Say exactly: "${CALLBACK_LINE}" Then wait and use the existing callback scheduling flow.`
+        }});
+        return;
+      } finally {
+        dougHandoffPending = false;
+      }
+    }
     logCustomerResponseState(call.call_id, {
       ...currentQuestionState(),
       awaiting_customer_response: awaitingCustomerResponse,
@@ -10317,7 +10393,9 @@ return true;
             response: {
               output_modalities: ["audio"],
               instructions:
-                'Say exactly: "Thank you for calling the DPA Help Center. This is Daisy speaking. How can I help you?" Say nothing else until the caller answers.'
+                sessionCallPhase === "INBOUND"
+                ? 'Say exactly: "Thank you for calling the DPA Help Center. This is Daisy speaking. How can I help you?" Say nothing else until the caller answers.'
+                : 'Say exactly: "Hi, this is Daisy calling from the DPA Help Center. Is now a good time to talk?" Say nothing else until the recipient answers.'
             }
           });
         }
@@ -10583,13 +10661,13 @@ return true;
           event.type ===
           "conversation.item.input_audio_transcription.completed"
         ) {
-          await appendTranscript(call.call_id, "lead", event.transcript);
           const turnKey = String(
             event.item_id ||
               stableHash(`${event.transcript}:${event.audio_end_ms || ""}`)
           );
           if (handledUserTurns.has(turnKey)) return;
           handledUserTurns.add(turnKey);
+          await appendTranscript(call.call_id, "lead", event.transcript);
           pendingCustomerTranscripts.push(cleanText(event.transcript, 8000));
           pendingTranscriptWasWhileAssistantSpeaking =
             pendingTranscriptWasWhileAssistantSpeaking ||
@@ -10870,6 +10948,7 @@ return true;
         }
         if (
           call &&
+          !dougMediaRedirecting &&
           !normalEndRequested &&
           !finalClosingRequested &&
           !finalPlaybackMarkName &&
@@ -10925,6 +11004,7 @@ return true;
     if (sustainedSpeechTimer) clearTimeout(sustainedSpeechTimer);
     if (
       call &&
+      !dougMediaRedirecting &&
       !normalEndRequested &&
       !finalClosingRequested &&
       !finalPlaybackMarkName &&
