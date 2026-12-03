@@ -6,7 +6,7 @@ const twilio = require("twilio");
 const WebSocket = require("ws");
 const { WebSocketServer } = WebSocket;
 const { requestsDougTransfer, dougTransferNumber, inDougBusinessHours, dialDoug,
-  transferStatus, finishTransfer, CALLBACK_LINE } = require("./doug-transfer");
+  transferStatus, transferAnswered, finishTransfer, CALLBACK_LINE } = require("./doug-transfer");
 const {
   buildInboundMondayUpdateValues,
   KeyedSerialQueue,
@@ -6520,6 +6520,7 @@ async function updateCallStatus(callId, status, extra = {}) {
 function publicCallResult(result = {}) {
   const fields = [
     "doug_handoff_requested", "doug_transfer_status", "doug_transfer_leg_sid", "doug_transfer_seconds",
+    "doug_transfer_answered_at", "daisy_dropped_at",
     "inbound_intent",
     "first_name",
     "last_name",
@@ -8453,7 +8454,7 @@ app.get("/health", async (req, res) => {
       status: "healthy",
       service: "helux-ai-inbound-calls",
       mode: "inbound-demo",
-      doug_handoff_revision: "20261202-v2",
+      doug_handoff_revision: "20261202-v3",
       doug_handoff_configured: Boolean(dougTransferNumber(process.env.DOUG_TRANSFER_PHONE_NUMBER, TWILIO_FROM_NUMBER)),
       outbound_calls_enabled: false,
       monday_connected: inboundMondayConnectionHealthy,
@@ -9112,6 +9113,21 @@ app.post("/api/v1/twilio/sms-status", async (req, res, next) => {
   }
 });
 
+app.post("/api/v1/twilio/doug-answered", async (req, res, next) => {
+  try {
+    if (!twilio.validateRequest(TWILIO_AUTH_TOKEN, req.get("x-twilio-signature") || "",
+      PUBLIC_BASE_URL + req.originalUrl, req.body)) return res.sendStatus(403);
+    const call = await validateCallToken(cleanText(req.query.call_id, 100), cleanText(req.query.token, 160));
+    const answered=transferAnswered(req.body,call?.twilio_call_sid);
+    if (!call?.result?.doug_handoff_requested || !answered) return res.sendStatus(403);
+    if (!call.result.doug_transfer_answered_at) await mergeCallResult(call.call_id,{
+      doug_transfer_answered_at:answered.at,doug_transfer_leg_sid:answered.leg
+    });
+    res.sendStatus(204);
+    void notifyHelux(await getCallById(call.call_id)).catch(error=>console.error("Doug answer log sync pending",error.message));
+  } catch(error) {next(error);}
+});
+
 app.post("/api/v1/twilio/doug-transfer", async (req, res, next) => {
   try {
     if (!twilio.validateRequest(TWILIO_AUTH_TOKEN, req.get("x-twilio-signature") || "",
@@ -9622,14 +9638,17 @@ return true;
         if (status === "dialing" && call.twilio_call_sid) {
           const action = new URL("/api/v1/twilio/doug-transfer", PUBLIC_BASE_URL);
           action.search = new URLSearchParams({call_id:call.call_id, token:call.stream_token}).toString();
+          const answer = new URL("/api/v1/twilio/doug-answered", action);
+          answer.search = action.search;
           dougMediaRedirecting = true;
+          const droppedAt = new Date().toISOString();
           stopCurrentCallAutomation();
           try {
             await stopAssistantForCustomer();
             if (streamSid) sendToTwilio({event:"clear",streamSid});
 
             await twilioClient.calls(call.twilio_call_sid).update({
-              twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href})
+              twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href,answerCallback:answer.href})
             });
           } catch {
             dougMediaRedirecting = false;
@@ -9640,6 +9659,7 @@ return true;
           if (dougMediaRedirecting) {
             // Twilio now owns the caller-to-Doug bridge. Close only Daisy's audio session.
             if (openaiSocket?.readyState === WebSocket.OPEN) openaiSocket.close(1000,"Transferred to Doug");
+            await mergeCallResult(call.call_id,{daisy_dropped_at:droppedAt});
             return;
           }
         }
