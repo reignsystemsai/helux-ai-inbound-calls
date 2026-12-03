@@ -8,7 +8,7 @@ const { WebSocketServer } = WebSocket;
 const programPolicy = require('./program-policy');
 const INBOUND_GREETING = 'Thank you for calling the DPA Help Center. This is Daisy speaking. How can I help you?';
 const { requestsDougTransfer, dougTransferNumber, inDougBusinessHours, dialDoug,
-  transferStatus, transferAnswered, finishTransfer, CALLBACK_LINE } = require("./doug-transfer");
+  transferStatus, transferAnswered, finishTransfer, CALLBACK_LINE, CALLBACK_LINE_ES, UNAVAILABLE_LINE } = require("./doug-transfer");
 const {
   buildInboundMondayUpdateValues,
   KeyedSerialQueue,
@@ -2328,7 +2328,7 @@ const INBOUND_TOOLS = Object.freeze([
       follow_up_date: { type: ["string", "null"], description: "Exact local date in YYYY-MM-DD format." },
       follow_up_time: { type: ["string", "null"], description: "Exact local time including hour and minute." },
       follow_up_timezone: { type: ["string", "null"] },
-      follow_up_reason: { type: "string", enum: ["readiness_application"] },
+      follow_up_reason: { type: "string", enum: ["readiness_application", "doug_callback"] },
       follow_up_declined: { type: "boolean" },
       call_summary: { type: ["string", "null"] }
     },
@@ -2347,7 +2347,7 @@ const INBOUND_TOOLS = Object.freeze([
 ]);
 
 const REALTIME_TOOLS = INBOUND_TOOLS;
-app.get('/api/v1/manager/text-practice/status',(_req,res)=>res.json({mode:'inbound',revision:programPolicy.REVISION}));
+app.get('/api/v1/manager/text-practice/status',(_req,res)=>res.json({mode:'inbound',revision:programPolicy.REVISION,handoff_revision:'20261203-v1'}));
 require('./text-practice').registerTextPractice({
   app, authenticateHelux, mode:'inbound', key:OPENAI_API_KEY, heluxKey:HELUX_API_KEY, model:OPENAI_REALTIME_MODEL,
   instructions:payload=>buildDaisyInboundInstructions({payload:{lead_source:'TEST',first_name:payload.first_name,state:payload.state},result:{}}),
@@ -7553,8 +7553,9 @@ async function executeInboundToolUnlocked(call, name, args) {
 
   if (name === "create_inbound_follow_up") {
     const followUpReason = cleanText(safeArgs.follow_up_reason, 100);
-    if (followUpReason !== "readiness_application") {
-      return { success: false, error: "The follow-up reason must be readiness_application." };
+    const dougCallback = followUpReason === "doug_callback";
+    if (dougCallback ? !call.result?.doug_callback_pending : followUpReason !== "readiness_application" || call.result?.doug_callback_pending) {
+      return { success: false, error: "Use the active follow-up reason." };
     }
     const followUpDeclined = safeArgs.follow_up_declined === true;
     const suppliedFollowUpDate = cleanText(safeArgs.follow_up_date, 20);
@@ -7596,6 +7597,9 @@ async function executeInboundToolUnlocked(call, name, args) {
         if (converted.callbackAt.getTime() <= Date.now()) {
           return { success: false, error: "The follow-up must be in the future." };
         }
+        if (dougCallback && !inDougBusinessHours(converted.callbackAt)) {
+          return { success: false, error: "Doug is available Monday–Saturday, 8 AM to 8 PM Eastern." };
+        }
         nextFollowUp = converted.callbackAt.toISOString();
       } catch (error) {
         return {
@@ -7611,6 +7615,7 @@ async function executeInboundToolUnlocked(call, name, args) {
       ? "new_lead_follow_up_declined"
       : "new_lead_follow_up_scheduled";
     const followUpRecord = {
+      ...(dougCallback ? {doug_callback_pending:false, follow_up_owner:"Doug", doug_callback_at:nextFollowUp} : {}),
       follow_up_date: followUpDeclined ? null : followUpDate,
       follow_up_time: followUpDeclined ? null : followUpTime,
       follow_up_timezone: followUpDeclined ? null : followUpTimezone,
@@ -7643,7 +7648,7 @@ async function executeInboundToolUnlocked(call, name, args) {
           callOutcome,
           followUpDeclined
             ? "Caller declined readiness-application follow-up"
-            : `Readiness-application follow-up scheduled for ${nextFollowUp}`,
+            : `${dougCallback ? "Doug callback" : "Readiness-application follow-up"} scheduled for ${nextFollowUp}`,
           callSummary,
           JSON.stringify({
             inbound_follow_up: followUpRecord,
@@ -7696,7 +7701,7 @@ async function executeInboundToolUnlocked(call, name, args) {
             () =>
               createInboundFollowUpRecord(
                 updatedCall.monday_item_id,
-                `Readiness application at ${nextFollowUp}`
+                `${dougCallback ? "Doug callback" : "Readiness application"} at ${nextFollowUp}`
               ),
             { maxAttempts: 3 }
           );
@@ -9602,8 +9607,7 @@ return true;
         response:{instructions:"Say exactly: "+JSON.stringify(stop.text)+" Then stop speaking."}});
       return;
     }
-    if (!programPolicy.directAnswer(transcript,{language:programContext.language})&&requestsDougTransfer(transcript)) {
-      if (dougHandoffAttempted) return;
+    if (!dougHandoffAttempted && requestsDougTransfer(transcript)) {
       dougHandoffAttempted = true;
       dougHandoffPending = true;
       try {
@@ -9641,13 +9645,22 @@ return true;
             return;
           }
         }
+        await mergeCallResult(call.call_id,{doug_callback_pending:true});
+        const line=programContext.language==='es'?CALLBACK_LINE_ES:status==='outside_hours'?CALLBACK_LINE:UNAVAILABLE_LINE;
         requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,response:{
-          instructions:`Say exactly: "${CALLBACK_LINE}" Then wait and use the existing callback scheduling flow.`
+          instructions:"Say exactly: "+JSON.stringify(line)+" Then wait for an answer."
         }});
         return;
       } finally {
         dougHandoffPending = false;
       }
+    }
+    if (dougHandoffAttempted && (await getCallById(call.call_id))?.result?.doug_callback_pending) {
+      await endLocalWaitingState("doug_callback");
+      requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,response:{
+        instructions:"Only book the callback from Doug. Do not return to the intake. Tomorrow means the next calendar day in Eastern time. Ask only for missing time details. Once the caller gives an exact future time Monday–Saturday 8 AM–8 PM Eastern (8 PM exclusive), use create_inbound_follow_up with follow_up_reason doug_callback and the caller's chosen date, time and timezone. If they decline, use follow_up_declined true. Say it is booked only if the tool confirms success; then close politely."
+      }});
+      return;
     }
     logCustomerResponseState(call.call_id, {
       ...currentQuestionState(),
