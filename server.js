@@ -1625,7 +1625,7 @@ function buildDaisyInboundInstructions(call) {
   return [
     inboundIntentStateInstruction(call),
     inboundPurchaseLocationStateInstruction(call),
-    programPolicy.assistanceLine(programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(payload.state)),
+    programPolicy.assistanceLine(programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.result?.purchase_state)||programPolicy.stateOf(payload.state)),
     programPolicy.POLICY,
     script
   ].join("\n\n");
@@ -2953,7 +2953,7 @@ function pendingQuestionType(value) {
   if (/emailaddress|email/.test(text)) return "caller_email";
   if (/realtor|realestateagent/.test(text)) return "has_realtor";
   if (/lender|preapproved|preapproval/.test(text)) return "applied_with_lender";
-  if (/what.*(?:city|area).*purchase|area.*purchase.*home/.test(text)) {
+  if (/what.*(?:city|area).*purchase|area.*purchase.*home|(?:ciudadyestado|ciudadozona).*comprar/.test(text)) {
     return "purchase_area";
   }
   if (/send.*link|text.*link|want.*link|receive.*link/.test(text)) {
@@ -9454,6 +9454,8 @@ mediaServer.on("connection", (twilioSocket) => {
       if (options.queueIfBusy === true) queuedResponseOptions = { ...options };
       return false;
     }
+    if(programContext.state)options={...options,response:{...options.response,
+      instructions:"The caller has already given their location in "+(programContext.state==="FL"?"Florida":"Georgia")+". Do not ask for it again. If mentioning assistance, use only the limits for that state. "+(options.response?.instructions||"Continue with the existing script.")}};
     if(programContext.language==="es")options={...options,response:{...options.response,
       instructions:"For the rest of this call respond only in Spanish. Translate the approved line faithfully without adding questions or changing its order. "+(options.response?.instructions||"Follow the existing script and safety rules.").replace("Say exactly:","Translate the following faithfully into Spanish:")}};
     const instruction = String(options.response?.instructions || "").trim();
@@ -9682,8 +9684,10 @@ return true;
         "application_link_permission"
       ].includes(String(pendingQuestionType || ""));
 
-    programContext.state=programPolicy.stateOf(transcript)||programContext.state||
-      programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.payload?.state);
+    const place=programPolicy.callerPlace(transcript);
+    programContext.state=place?.state||programContext.state||
+      programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.result?.purchase_state)||programPolicy.stateOf(call?.payload?.state);
+    const locationKnown=Boolean(programContext.state);
     const protectedTurn=programPolicy.programIntent(transcript);
     const pending=pendingQuestionText;
     const language=programContext.language;
@@ -9698,10 +9702,10 @@ return true;
         duringLogin&&programPolicy.isQuestion(transcript)?programPolicy.loginQuestion(transcript,language):null;
       if(turn===customerTurn&&!currentCallIsTerminal()){
         const next=duringLogin?loginCheck:
-          pendingQuestionType==="purchase_area"&&!inboundPurchaseLocationLabel(call)?
+          pendingQuestionType==="purchase_area"&&!locationKnown?
             (language==='es'?'¿En qué ciudad y estado quiere comprar una vivienda?':'What city and state would you like to purchase a home in?'):
             programPolicy.inboundNext(pending,programContext.state,language,transcript);
-        const response=answer?'Start with this brief, verified answer: '+JSON.stringify(answer)+'. ':
+        const response=answer?'Say this verified answer once, without expanding or repeating it: '+JSON.stringify(answer)+'. ':
           duringLogin&&programPolicy.isQuestion(transcript)?'Answer the actual sign-in question briefly before asking for confirmation. ':
             transcript==='[Private financial details omitted]'?'Briefly direct the caller away from sharing financial details. ':'';
         const resume=next?'End with this exact script line: '+JSON.stringify(next):
@@ -9827,10 +9831,8 @@ return true;
     }
 
     if (pendingQuestionType === "purchase_area") {
-      const confirmedPurchaseArea = exactMeaningfulPurchaseArea(transcript);
-      const statedState=programPolicy.stateOf(transcript);
-      const stateOnly=statedState&&/^(?:(?:i(?:'m| am) in|estoy en|en|in)\s+)?(?:georgia|ga|florida|fl)[.! ]*$/i.test(transcript.trim());
-      const confirmedPurchaseLocation = parseInboundPurchaseLocation(transcript)||(stateOnly?{city:null,state:statedState}:null);
+      const confirmedPurchaseArea = place?.area||exactMeaningfulPurchaseArea(transcript);
+      const confirmedPurchaseLocation = parseInboundPurchaseLocation(transcript)||place;
       if (
         !confirmedPurchaseArea ||
         (sessionCallPhase === "INBOUND" && !confirmedPurchaseLocation)
@@ -10432,10 +10434,8 @@ return true;
         if (event.type === "response.output_audio_transcript.delta") {
           assistantTranscriptBuffer += event.delta || "";
           const duplicatePurchaseLocationQuestion =
-            Boolean(inboundPurchaseLocationLabel(call)) &&
-            /\bwhat city and state\b.{0,100}\bpurchase\b/i.test(
-              assistantTranscriptBuffer
-            );
+            Boolean(programContext.state||inboundPurchaseLocationLabel(call)) &&
+            programPolicy.locationQuestion(assistantTranscriptBuffer);
           const compliance = duplicatePurchaseLocationQuestion
             ? {
                 allowed: false,
