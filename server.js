@@ -8453,7 +8453,7 @@ app.get("/health", async (req, res) => {
       status: "healthy",
       service: "helux-ai-inbound-calls",
       mode: "inbound-demo",
-      doug_handoff_revision: "20261202-v1",
+      doug_handoff_revision: "20261202-v2",
       doug_handoff_configured: Boolean(dougTransferNumber(process.env.DOUG_TRANSFER_PHONE_NUMBER, TWILIO_FROM_NUMBER)),
       outbound_calls_enabled: false,
       monday_connected: inboundMondayConnectionHealthy,
@@ -9298,6 +9298,7 @@ mediaServer.on("connection", (twilioSocket) => {
   }
 
   function sendToTwilio(message) {
+    if (dougMediaRedirecting && message.event === "media") return false;
     if (twilioSocket.readyState === WebSocket.OPEN) {
       twilioSocket.send(JSON.stringify(message));
       return true;
@@ -9621,17 +9622,25 @@ return true;
         if (status === "dialing" && call.twilio_call_sid) {
           const action = new URL("/api/v1/twilio/doug-transfer", PUBLIC_BASE_URL);
           action.search = new URLSearchParams({call_id:call.call_id, token:call.stream_token}).toString();
-          await stopAssistantForCustomer();
-          stopCurrentCallAutomation();
           dougMediaRedirecting = true;
+          stopCurrentCallAutomation();
           try {
+            await stopAssistantForCustomer();
+            if (streamSid) sendToTwilio({event:"clear",streamSid});
+
             await twilioClient.calls(call.twilio_call_sid).update({
               twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href})
             });
-            return;
           } catch {
             dougMediaRedirecting = false;
+            assistantResponseActive = false;
+            responseCreatePending = false;
             await mergeCallResult(call.call_id, {doug_transfer_status:"failed"});
+          }
+          if (dougMediaRedirecting) {
+            // Twilio now owns the caller-to-Doug bridge. Close only Daisy's audio session.
+            if (openaiSocket?.readyState === WebSocket.OPEN) openaiSocket.close(1000,"Transferred to Doug");
+            return;
           }
         }
         requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,response:{
@@ -10379,6 +10388,7 @@ return true;
     });
 
     openaiSocket.on("message", async (rawMessage) => {
+      if (dougMediaRedirecting) return;
       try {
         let event;
         try {
@@ -10815,7 +10825,7 @@ return true;
           reason || ""
         )}`
       );
-      if (!closed && twilioSocket.readyState === WebSocket.OPEN) {
+      if (!closed && !dougMediaRedirecting && twilioSocket.readyState === WebSocket.OPEN) {
         twilioSocket.close();
       }
     });
@@ -10925,6 +10935,7 @@ return true;
       }
 
       if (message.event === "media") {
+        if (dougMediaRedirecting) return;
         const payload = message.media?.payload;
         latestMediaTimestamp = Number(message.media?.timestamp || 0);
         if (!payload || currentCallIsTerminal()) return;
