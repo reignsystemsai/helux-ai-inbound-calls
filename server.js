@@ -233,7 +233,7 @@ function inlineRequestsProhibitedInformation(value) {
 }
 
 function guardAssistantOutput(value) {
-  if (programPolicy.blocksSpeech(value)) return { allowed: false, code: "DPA_PROGRAM_POLICY", replacement: programPolicy.TEAM };
+  if (programPolicy.blocksSpeech(value,{partial:true})) return { allowed: false, code: "DPA_PROGRAM_POLICY", replacement: programPolicy.TEAM };
   if (inlineAssistantRateViolation(value)) return { allowed: false, code: "INTEREST_RATE_POLICY", replacement: interestRateResponse() };
   if (inlineRequestsProhibitedInformation(value)) return { allowed: false, code: "SENSITIVE_INFORMATION_REQUEST", replacement: "I don't need that sensitive information. Let's continue with the non-sensitive information needed for your DPA next step." };
   if (INLINE_UNSCRIPTED_FILLER.some((pattern) => pattern.test(String(value || "")))) {
@@ -1355,7 +1355,7 @@ Answer only the caller's actual question. Do not recite every approved response.
 
 IF ASKED HOW MUCH ASSISTANCE IS AVAILABLE
 You may say:
-"Some down payment assistance programs may offer up to $100,000 in assistance. The amount available depends on the program and the homebuyer's eligibility."
+Give the current state-specific assistance maximum in the policy, with the required qualifier. If the state is unknown, state both maxima.
 
 "Some programs have income limits, while others may not."
 
@@ -1370,19 +1370,7 @@ IF ASKED HOW DOWN PAYMENT ASSISTANCE WORKS
 Say:
 "Please keep in mind that this is only a general example. Specific programs and assistance amounts depend on your eligibility, which will be reviewed as you move through the process."
 
-"Let's say someone qualifies for assistance equal to five percent of the home's purchase price."
-
-"Five percent of a $400,000 home would be $20,000. Depending on the program, that money may be used toward the down payment and possibly some closing costs."
-
-"Again, that is only a general example."
-
-Then ask:
-"About how much are the homes you're considering?"
-
-Save estimated_home_price and calculate exactly five percent with save_inbound_caller_context. Respond:
-"So, using that same example, five percent of a home priced around $[Home Price] would be approximately $[Calculated Amount]. That does not mean that is the exact amount you would receive, but it gives you a general idea of how some programs work."
-
-Then ask:
+Do not give a dollar example or ask for a home price. Then ask:
 "How soon would you like to become a homeowner?"
 
 Save the exact answer as homebuying_timeline and include it in call_summary. Continue directly to the next relevant scripted question.
@@ -1622,20 +1610,6 @@ function inboundPurchaseLocationStateInstruction(call) {
   ].join("\n");
 }
 
-function inboundAssistanceMaximumStateInstruction(call) {
-  const alreadyMentioned =
-    call?.result?.assistance_maximum_mentioned === true;
-  return [
-    "SESSION ASSISTANCE-MAXIMUM STATE",
-    alreadyMentioned
-      ? "The approved statement that some programs may offer up to $100,000 has already been said during this call."
-      : "The approved statement that some programs may offer up to $100,000 has not been said during this call.",
-    alreadyMentioned
-      ? "Do not repeat that amount or statement again. Continue with the current talk track."
-      : "Use that approved statement no more than once, and only when it directly answers the caller's question."
-  ].join("\n");
-}
-
 function buildDaisyInboundInstructions(call) {
   const payload = call?.payload || {};
   const callerPhone = validE164Phone(call?.phone)
@@ -1651,7 +1625,7 @@ function buildDaisyInboundInstructions(call) {
   return [
     inboundIntentStateInstruction(call),
     inboundPurchaseLocationStateInstruction(call),
-    inboundAssistanceMaximumStateInstruction(call),
+    programPolicy.assistanceLine(programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(payload.state)),
     programPolicy.POLICY,
     script
   ].join("\n\n");
@@ -9212,9 +9186,6 @@ mediaServer.on("connection", (twilioSocket) => {
   let responseCreatePending = false;
   let queuedResponseOptions = null;
   let activeResponseRequestOptions = null;
-  let activeResponseIncludesAssistanceMaximum = false;
-  let assistanceMaximumMentioned =
-    call?.result?.assistance_maximum_mentioned === true;
   let pendingResponsePreservesQuestion = false;
   let activeResponsePreservesQuestion = false;
   let assistantResponseFinished = true;
@@ -9264,6 +9235,7 @@ mediaServer.on("connection", (twilioSocket) => {
   let lastWaitingPromptKind = null;
   let suspendedQuestionState = null;
   let complianceRecoveryActive = false;
+  let lastPolicyRetryTurn=-1;
   let disconnectPersistencePromise = null;
   let dougHandoffPending = false;
   let dougMediaRedirecting = false;
@@ -9714,18 +9686,27 @@ return true;
       programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.payload?.state);
     const protectedTurn=programPolicy.programIntent(transcript);
     const pending=pendingQuestionText;
-    const duringLogin=/\b(?:PREPHUB|sign.in|log.in|inicio de sesi[oó]n)\b/i.test(pending||'')&&
+    const language=programContext.language;
+    const loginCheck=programPolicy.LOGIN_CHECK[language];
+    const askedLogin=Object.values(programPolicy.LOGIN_CHECK).some(line=>(pending||'').endsWith(line));
+    const duringLogin=askedLogin||/\b(?:sign.in|log.in|inicio de sesi[oó]n|iniciar sesi[oó]n)\b/i.test(pending||'')&&
       /\b(?:email|correo|link|enlace)\b/i.test(pending||'');
-    if (protectedTurn || transcript==='[Private financial details omitted]' || programPolicy.isQuestion(transcript)&&duringLogin) {
+    const loginConfirmed=duringLogin&&programPolicy.signedIn(transcript,askedLogin);
+    if (protectedTurn || transcript==='[Private financial details omitted]' || duringLogin&&!loginConfirmed) {
       const turn=customerTurn;
       const answer=protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):
-        duringLogin?programPolicy.LOGIN_ANSWER[programContext.language]:null;
+        duringLogin&&programPolicy.isQuestion(transcript)?programPolicy.loginQuestion(transcript,language):null;
       if(turn===customerTurn&&!currentCallIsTerminal()){
+        const next=duringLogin?loginCheck:
+          pendingQuestionType==="purchase_area"&&!inboundPurchaseLocationLabel(call)?
+            (language==='es'?'¿En qué ciudad y estado quiere comprar una vivienda?':'What city and state would you like to purchase a home in?'):
+            programPolicy.inboundNext(pending,programContext.state,language,transcript);
         const response=answer?'Start with this brief, verified answer: '+JSON.stringify(answer)+'. ':
-          'Briefly direct the caller away from sharing financial details. ';
-        const resume=duringLogin?'Then return to the same PREPHUB login step and give just the existing instruction.':
-          'Then continue the NEXT applicable safe step in the current inbound script, in its original order. Do not replay the previous question, add a question, treat a general question as a completed answer, or ask again for the caller’s state.';
-        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:duringLogin,
+          duringLogin&&programPolicy.isQuestion(transcript)?'Answer the actual sign-in question briefly before asking for confirmation. ':
+            transcript==='[Private financial details omitted]'?'Briefly direct the caller away from sharing financial details. ':'';
+        const resume=next?'End with this exact script line: '+JSON.stringify(next):
+          'Say the actual next safe line in the existing script. If the caller interrupted an unanswered question, finish that step. Never announce a transition in place of a question.';
+        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:pendingQuestionType==="purchase_area",
           response:{instructions:response+resume}});
       }
       return;
@@ -9847,7 +9828,9 @@ return true;
 
     if (pendingQuestionType === "purchase_area") {
       const confirmedPurchaseArea = exactMeaningfulPurchaseArea(transcript);
-      const confirmedPurchaseLocation = parseInboundPurchaseLocation(transcript);
+      const statedState=programPolicy.stateOf(transcript);
+      const stateOnly=statedState&&/^(?:(?:i(?:'m| am) in|estoy en|en|in)\s+)?(?:georgia|ga|florida|fl)[.! ]*$/i.test(transcript.trim());
+      const confirmedPurchaseLocation = parseInboundPurchaseLocation(transcript)||(stateOnly?{city:null,state:statedState}:null);
       if (
         !confirmedPurchaseArea ||
         (sessionCallPhase === "INBOUND" && !confirmedPurchaseLocation)
@@ -10437,7 +10420,6 @@ return true;
           }
           activeResponsePreservesQuestion = pendingResponsePreservesQuestion;
           pendingResponsePreservesQuestion = false;
-          activeResponseIncludesAssistanceMaximum = false;
           activeResponseWaitingPromptKind = pendingResponseWaitingPromptKind;
           pendingResponseWaitingPromptKind = null;
           assistantTranscriptBuffer = "";
@@ -10449,32 +10431,6 @@ return true;
 
         if (event.type === "response.output_audio_transcript.delta") {
           assistantTranscriptBuffer += event.delta || "";
-          const includesAssistanceMaximum =
-            /\bup to\s+(?:\$\s*)?(?:100(?:,\s*|\s*)000|one hundred thousand)(?:\s+dollars?)?\b/i.test(
-              assistantTranscriptBuffer
-            );
-          const duplicateAssistanceMaximum =
-            includesAssistanceMaximum &&
-            assistanceMaximumMentioned &&
-            !activeResponseIncludesAssistanceMaximum;
-          if (
-            includesAssistanceMaximum &&
-            !assistanceMaximumMentioned &&
-            !activeResponseIncludesAssistanceMaximum
-          ) {
-            activeResponseIncludesAssistanceMaximum = true;
-            assistanceMaximumMentioned = true;
-            await mergeCallResult(call.call_id, {
-              assistance_maximum_mentioned: true
-            });
-            call = {
-              ...call,
-              result: {
-                ...(call.result || {}),
-                assistance_maximum_mentioned: true
-              }
-            };
-          }
           const duplicatePurchaseLocationQuestion =
             Boolean(inboundPurchaseLocationLabel(call)) &&
             /\bwhat city and state\b.{0,100}\bpurchase\b/i.test(
@@ -10486,12 +10442,6 @@ return true;
                 code: "DUPLICATE_PURCHASE_LOCATION_QUESTION",
                 replacement: null
               }
-            : duplicateAssistanceMaximum
-              ? {
-                  allowed: false,
-                  code: "DUPLICATE_ASSISTANCE_MAXIMUM",
-                  replacement: null
-                }
             : guardAssistantOutput(assistantTranscriptBuffer);
           if (!compliance.allowed && !complianceRecoveryActive) {
             complianceRecoveryActive = true;
@@ -10502,15 +10452,12 @@ return true;
             queuedResponseOptions = null;
             if (
               compliance.code === "UNSCRIPTED_FILLER" ||
-              compliance.code === "DUPLICATE_PURCHASE_LOCATION_QUESTION" ||
-              compliance.code === "DUPLICATE_ASSISTANCE_MAXIMUM"
+              compliance.code === "DUPLICATE_PURCHASE_LOCATION_QUESTION"
             ) {
               const originalOptions = activeResponseRequestOptions || {};
               const originalResponse = originalOptions.response || {};
               const duplicateLocationBlocked =
                 compliance.code === "DUPLICATE_PURCHASE_LOCATION_QUESTION";
-              const duplicateAssistanceMaximumBlocked =
-                compliance.code === "DUPLICATE_ASSISTANCE_MAXIMUM";
               requestAssistantResponse({
                 ...originalOptions,
                 queueIfBusy: true,
@@ -10520,9 +10467,7 @@ return true;
                     originalResponse.output_modalities || ["audio"],
                   instructions: duplicateLocationBlocked
                     ? "The caller's purchase city and state are already saved. Do not ask for either value again. Continue from the current conversation stage with only the next exact approved scripted line."
-                    : duplicateAssistanceMaximumBlocked
-                      ? "The approved assistance maximum has already been stated during this call. Do not repeat the amount. Continue from the current conversation stage with only the next exact approved scripted line."
-                      : [
+                    : [
                         originalResponse.instructions,
                         "Retry the same response using the existing script exactly. Start directly with the required scripted words. Do not add any preface, transition, internal thought, planning narration, or new offer. Do not change, expand, summarize, or reinterpret the approved talk track."
                         ].filter(Boolean).join("\n")
@@ -10655,9 +10600,10 @@ return true;
         if (event.type === "response.output_audio_transcript.done") {
           if (complianceRecoveryActive) return;
           if (!audioGate.review(event.transcript)) {
-            if (!programPolicy.blocksSpeech(event.transcript)) return;
+            if (!programPolicy.blocksSpeech(event.transcript)||lastPolicyRetryTurn===customerTurn) return;
+            lastPolicyRetryTurn=customerTurn;
             requestAssistantResponse({queueIfBusy:true,allowWhileAwaiting:true,
-              response:{instructions:'Say exactly: '+JSON.stringify(programPolicy.TEAM)+' Resume the next safe script step.'}});
+              response:{instructions:'Retry with only the next actual safe scripted line. Do not give any amount except the approved state-specific limits with their qualifier. Do not say Let’s continue with your next step. '+(activeResponseRequestOptions?.response?.instructions||'')}});
             return;
           }
           if (!assistantTranscriptBuffer && event.transcript) {
