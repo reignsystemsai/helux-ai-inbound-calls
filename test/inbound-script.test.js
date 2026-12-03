@@ -110,7 +110,7 @@ test("the assistance maximum can be spoken only once per call", () => {
   );
 });
 
-test("the how-to-get-started path restores the qualification flow", () => {
+test("the approved readiness script stays intact while live policy blocks collecting financial details", () => {
   const serverSource = fs.readFileSync(
     path.join(__dirname, "..", "server.js"),
     "utf8"
@@ -126,6 +126,6 @@ test("the how-to-get-started path restores the qualification flow", () => {
   );
   assert.match(
     serverSource,
-    /function inboundQualificationStateInstruction[\s\S]{0,1600}Do not skip this requirement/
+    /function buildDaisyInboundInstructions[\s\S]{0,1200}programPolicy.POLICY/
   );
 });

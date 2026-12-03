@@ -5,6 +5,8 @@ const { Pool } = require("pg");
 const twilio = require("twilio");
 const WebSocket = require("ws");
 const { WebSocketServer } = WebSocket;
+const programPolicy = require('./program-policy');
+const INBOUND_GREETING = 'Thank you for calling the DPA Help Center. This is Daisy speaking. How can I help you?';
 const { requestsDougTransfer, dougTransferNumber, inDougBusinessHours, dialDoug,
   transferStatus, transferAnswered, finishTransfer, CALLBACK_LINE } = require("./doug-transfer");
 const {
@@ -231,6 +233,7 @@ function inlineRequestsProhibitedInformation(value) {
 }
 
 function guardAssistantOutput(value) {
+  if (programPolicy.blocksSpeech(value)) return { allowed: false, code: "DPA_PROGRAM_POLICY", replacement: programPolicy.TEAM };
   if (inlineAssistantRateViolation(value)) return { allowed: false, code: "INTEREST_RATE_POLICY", replacement: interestRateResponse() };
   if (inlineRequestsProhibitedInformation(value)) return { allowed: false, code: "SENSITIVE_INFORMATION_REQUEST", replacement: "I don't need that sensitive information. Let's continue with the non-sensitive information needed for your DPA next step." };
   if (INLINE_UNSCRIPTED_FILLER.some((pattern) => pattern.test(String(value || "")))) {
@@ -1633,44 +1636,6 @@ function inboundAssistanceMaximumStateInstruction(call) {
   ].join("\n");
 }
 
-function inboundMissingQualificationFields(call) {
-  const result = call?.result || {};
-  return [
-    [
-      "estimated_credit_score",
-      result.estimated_credit_score || result.credit_score
-    ],
-    ["annual_household_income", result.annual_household_income],
-    [
-      "two_year_tax_filing_status",
-      result.two_year_tax_filing_status || result.tax_return_status
-    ],
-    [
-      "two_year_employment_history",
-      result.two_year_employment_history || result.job_history
-    ]
-  ]
-    .filter(([, value]) => !cleanInboundContactValue(value, 500))
-    .map(([field]) => field);
-}
-
-function inboundQualificationStateInstruction(call) {
-  const missing = inboundMissingQualificationFields(call);
-  if (!missing.length) {
-    return [
-      "SESSION QUALIFICATION STATE",
-      "Credit score, annual household income, tax-return history, and employment history are all saved.",
-      "Do not repeat any qualification question. Continue from the current conversation stage."
-    ].join("\n");
-  }
-  return [
-    "SESSION QUALIFICATION STATE",
-    `The following required qualification answers are still missing: ${missing.join(", ")}.`,
-    "Before follow-up scheduling or closing, complete the existing REQUIRED PRE-CLOSING READINESS CHECK.",
-    "Ask only the missing approved qualification questions, one at a time, in their existing script order. Do not skip this requirement."
-  ].join("\n");
-}
-
 function buildDaisyInboundInstructions(call) {
   const payload = call?.payload || {};
   const callerPhone = validE164Phone(call?.phone)
@@ -1687,7 +1652,7 @@ function buildDaisyInboundInstructions(call) {
     inboundIntentStateInstruction(call),
     inboundPurchaseLocationStateInstruction(call),
     inboundAssistanceMaximumStateInstruction(call),
-    inboundQualificationStateInstruction(call),
+    programPolicy.POLICY,
     script
   ].join("\n\n");
 }
@@ -2408,6 +2373,12 @@ const INBOUND_TOOLS = Object.freeze([
 ]);
 
 const REALTIME_TOOLS = INBOUND_TOOLS;
+app.get('/api/v1/manager/text-practice/status',(_req,res)=>res.json({mode:'inbound',revision:programPolicy.REVISION}));
+require('./text-practice').registerTextPractice({
+  app, authenticateHelux, mode:'inbound', key:OPENAI_API_KEY, heluxKey:HELUX_API_KEY, model:OPENAI_REALTIME_MODEL,
+  instructions:payload=>buildDaisyInboundInstructions({payload:{lead_source:'TEST',first_name:payload.first_name,state:payload.state},result:{}}),
+  opening:()=>INBOUND_GREETING, tools:REALTIME_TOOLS
+});
 
 async function runMigrationStep(name, sql, options = {}) {
   const { optional = false } = options;
@@ -7351,7 +7322,9 @@ async function executeInboundTool(call, name, args) {
 }
 
 async function executeInboundToolUnlocked(call, name, args) {
-  const safeArgs = args && typeof args === "object" ? args : {};
+  const safeArgs = args && typeof args === "object" ? {...args} : {};
+  for (const field of ["annual_household_income","estimated_credit_score","two_year_tax_filing_status","two_year_employment_history","purchase_price","credit_score","annual_income"])
+    delete safeArgs[field];
 
   if (name === "save_inbound_caller_context") {
     const suppliedIntent = cleanText(safeArgs.intent, 80);
@@ -7841,6 +7814,7 @@ async function executeInboundToolUnlocked(call, name, args) {
 }
 
 async function executeDougTool(call, name, args, sessionCallPhase) {
+  if (name === "calculate_preliminary_dti") return {success:false,error:programPolicy.TEAM};
   const safeArgs = args && typeof args === "object" ? args : {};
   const permittedWaitingEnd =
     name === "mark_contact_restriction" ||
@@ -8041,8 +8015,8 @@ async function executeDougTool(call, name, args, sessionCallPhase) {
 
     const resourceType = cleanText(safeArgs.resource_type, 50);
     const resource = DAISY_RESOURCE_LIBRARY[resourceType];
-    if (!resource) {
-      return { success: false, error: "Unsupported resource type." };
+    if (!resource || !programPolicy.isDpaLink(resource.url)) {
+      return { success: false, error: "Only DPA Help Center links are available." };
     }
 
     try {
@@ -9618,12 +9592,21 @@ return true;
     responseReminderCount = 0;
   }
 
+  const audioGate=programPolicy.createAudioGate(payload=>{
+    if(!streamSid||dougMediaRedirecting)return;
+    if(responseStartTimestamp===null)responseStartTimestamp=latestMediaTimestamp;
+    assistantAudioQueuedForResponse=true;
+    sendToTwilio({event:"media",streamSid,media:{payload}});
+    sendMark();
+  });
+  const programContext={questions:0,state:null};
   async function processCompletedCustomerTranscript(
     transcript,
     beganWhileAssistantSpeaking = false
   ) {
     if (currentCallIsTerminal() || dougHandoffPending || dougMediaRedirecting) return;
     customerTurn++;
+    transcript=programPolicy.redactCaller(transcript);
     if (requestsDougTransfer(transcript)) {
       if (dougHandoffAttempted) return;
       dougHandoffAttempted = true;
@@ -9724,21 +9707,20 @@ return true;
         "application_link_permission"
       ].includes(String(pendingQuestionType || ""));
 
-    if (isInterestRateQuestion(transcript)) {
-      const returnToQuestion = awaitingCustomerResponse && pendingQuestionText
-        ? pendingQuestionType === "intent_discovery"
-          ? " Then continue with the next applicable scripted step using the caller's already stated reason and saved context. Do not ask why they are calling again, and do not list or restate the routing choices."
-          : ` Then ask this still-pending question once and stop: ${JSON.stringify(pendingQuestionText)}`
-        : "";
-      requestAssistantResponse({
-        queueIfBusy: true,
-        allowWhileAwaiting: true,
-        preservePendingQuestion: awaitingCustomerResponse,
-        response: {
-          output_modalities: ["audio"],
-          instructions: `Say exactly: ${JSON.stringify(interestRateResponse())}.${returnToQuestion}`
-        }
-      });
+    programContext.state=programPolicy.stateOf(transcript)||programContext.state||
+      programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.payload?.state);
+    const protectedTurn=programPolicy.programIntent(transcript);
+    if (protectedTurn || transcript==='[Private financial details omitted]') {
+      const turn=customerTurn;
+      const pending=pendingQuestionText;
+      const reply=text=>requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:true,
+        response:{instructions:'Say exactly: '+JSON.stringify(text)+' Then stop and listen.'}});
+      if (protectedTurn==='program' && programContext.questions<2 && programContext.state)
+        reply('Let me look that up for you, just give me one moment.');
+      const answer=protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):programPolicy.TEAM;
+      if(turn===customerTurn&&!currentCallIsTerminal()&&answer){
+        reply(answer+(pending&&!programPolicy.blocksSpeech(pending)&&!answer.endsWith('?')?' '+pending:''));
+      }
       return;
     }
 
@@ -10069,6 +10051,7 @@ return true;
 
   async function stopAssistantForCustomer() {
     if (!assistantResponseActive) return;
+    audioGate.block();
     sendToOpenAI({ type: "response.cancel" });
     await handleInterruption();
   }
@@ -10424,13 +10407,14 @@ return true;
               output_modalities: ["audio"],
               instructions:
                 sessionCallPhase === "INBOUND"
-                ? 'Say exactly: "Thank you for calling the DPA Help Center. This is Daisy speaking. How can I help you?" Say nothing else until the caller answers.'
+                ? 'Say exactly: '+JSON.stringify(INBOUND_GREETING)+' Say nothing else until the caller answers.' 
                 : 'Say exactly: "Hi, this is Daisy calling from the DPA Help Center. Is now a good time to talk?" Say nothing else until the recipient answers.'
             }
           });
         }
 
         if (event.type === "response.created") {
+          audioGate.reset();
           responseCreatePending = false;
           assistantResponseActive = true;
           assistantResponseFinished = false;
@@ -10504,6 +10488,7 @@ return true;
             : guardAssistantOutput(assistantTranscriptBuffer);
           if (!compliance.allowed && !complianceRecoveryActive) {
             complianceRecoveryActive = true;
+            audioGate.block();
             sendToOpenAI({ type: "response.cancel" });
             if (streamSid) sendToTwilio({ event: "clear", streamSid });
             pendingMarkNames.clear();
@@ -10568,17 +10553,7 @@ return true;
           event.type === "response.output_audio.delta" ||
           event.type === "response.audio.delta"
         ) {
-          if (!event.delta || !streamSid) return;
-          if (responseStartTimestamp === null) {
-            responseStartTimestamp = latestMediaTimestamp;
-          }
-          assistantAudioQueuedForResponse = true;
-          sendToTwilio({
-            event: "media",
-            streamSid,
-            media: { payload: event.delta }
-          });
-          sendMark();
+          audioGate.push(event.delta);
           return;
         }
 
@@ -10671,6 +10646,13 @@ return true;
         }
 
         if (event.type === "response.output_audio_transcript.done") {
+          if (complianceRecoveryActive) return;
+          if (!audioGate.review(event.transcript)) {
+            if (!programPolicy.blocksSpeech(event.transcript)) return;
+            requestAssistantResponse({queueIfBusy:true,allowWhileAwaiting:true,
+              response:{instructions:'Say exactly: '+JSON.stringify(programPolicy.TEAM)+' Resume the next safe script step.'}});
+            return;
+          }
           if (!assistantTranscriptBuffer && event.transcript) {
             assistantTranscriptBuffer = event.transcript;
           }
@@ -10697,6 +10679,7 @@ return true;
           );
           if (handledUserTurns.has(turnKey)) return;
           handledUserTurns.add(turnKey);
+          event.transcript=programPolicy.redactCaller(event.transcript);
           await appendTranscript(call.call_id, "lead", event.transcript);
           pendingCustomerTranscripts.push(cleanText(event.transcript, 8000));
           pendingTranscriptWasWhileAssistantSpeaking =
