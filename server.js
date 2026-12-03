@@ -9456,6 +9456,8 @@ mediaServer.on("connection", (twilioSocket) => {
     }
     if(programContext.state)options={...options,response:{...options.response,
       instructions:"The caller has already given their location in "+(programContext.state==="FL"?"Florida":"Georgia")+". Do not ask for it again. If mentioning assistance, use only the limits for that state. "+(options.response?.instructions||"Continue with the existing script.")}};
+    if(call?.result?.first_name&&call?.result?.last_name)options={...options,response:{...options.response,
+      instructions:"The caller’s full name is already saved. Never ask for it again. "+(options.response?.instructions||"Continue with the existing script.")}};
     if(programContext.language==="es")options={...options,response:{...options.response,
       instructions:"For the rest of this call respond only in Spanish. Translate the approved line faithfully without adding questions or changing its order. "+(options.response?.instructions||"Follow the existing script and safety rules.").replace("Say exactly:","Translate the following faithfully into Spanish:")}};
     const instruction = String(options.response?.instructions || "").trim();
@@ -9584,7 +9586,23 @@ return true;
     customerTurn++;
     if(programPolicy.spanish(transcript))programContext.language="es";
     transcript=programPolicy.redactCaller(transcript);
-    if (requestsDougTransfer(transcript)) {
+    const stop=programPolicy.stopRequest(transcript,programContext.language);
+    if(stop){
+      const reason=stop.explicit?"Caller requested no further calls":"Caller no longer interested";
+      const saved=await executeInboundTool(call,"mark_contact_restriction",{
+        restriction_type:"do_not_call",reason,stop_voice:true,stop_sms:false,stop_email:false
+      });
+      if(!saved?.success)throw new Error("The call-list stop could not be saved.");
+      await mergeCallResult(call.call_id,{normal_completion_recorded:true,stop_calls:true,completion_reason:reason});
+      call=(await getCallById(call.call_id))||call;
+      beginNormalCallTermination("contact_stop");
+      normalCompletionRecorded=true;
+      void notifyInboundCrmOnce();
+      requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,allowTerminalClosing:true,
+        response:{instructions:"Say exactly: "+JSON.stringify(stop.text)+" Then stop speaking."}});
+      return;
+    }
+    if (!programPolicy.directAnswer(transcript,{language:programContext.language})&&requestsDougTransfer(transcript)) {
       if (dougHandoffAttempted) return;
       dougHandoffAttempted = true;
       dougHandoffPending = true;
@@ -9656,7 +9674,8 @@ return true;
 
     if (
       overlappedAssistant &&
-      !customerExplicitlyInterrupted(transcript)
+      !customerExplicitlyInterrupted(transcript) &&
+      !programPolicy.isQuestion(transcript)
     ) {
       console.log(
         JSON.stringify({
@@ -9671,7 +9690,7 @@ return true;
 
     if (
       assistantResponseActive &&
-      customerExplicitlyInterrupted(transcript)
+      (customerExplicitlyInterrupted(transcript)||programPolicy.isQuestion(transcript))
     ) {
       await stopAssistantForCustomer();
     }
@@ -9696,21 +9715,42 @@ return true;
     const duringLogin=askedLogin||/\b(?:sign.in|log.in|inicio de sesi[oó]n|iniciar sesi[oó]n)\b/i.test(pending||'')&&
       /\b(?:email|correo|link|enlace)\b/i.test(pending||'');
     const loginConfirmed=duringLogin&&programPolicy.signedIn(transcript,askedLogin);
-    if (protectedTurn || transcript==='[Private financial details omitted]' || duringLogin&&!loginConfirmed) {
+    const reportedName=programPolicy.callerName(transcript,{expected:customerTurn===1||pendingQuestionType==="caller_name"});
+    if(reportedName){
+      const capturedName=normalizeInboundFullName(reportedName);
+      const activeCall=(await getCallById(call.call_id))||call;
+      const saved=await executeInboundTool(activeCall,"save_inbound_caller_context",{
+        full_name:capturedName.full_name,first_name:capturedName.first_name,last_name:capturedName.last_name
+      });
+      if(!saved?.success)throw new Error("The caller name could not be persisted.");
+      call=(await getCallById(call.call_id))||call;
+      refreshActiveRealtimeInstructions();
+      if(pendingQuestionType==="caller_name")await endLocalWaitingState("caller_name_saved");
+    }
+    const nameSaved=Boolean(call?.result?.first_name&&call?.result?.last_name);
+    const direct=programPolicy.directAnswer(transcript,programContext);
+    const separateQuestion=programPolicy.isQuestion(transcript)&&!loginConfirmed;
+    if (direct || protectedTurn || separateQuestion || transcript==='[Private financial details omitted]' || duringLogin&&!loginConfirmed || reportedName&&programPolicy.nameQuestion(pending)) {
       const turn=customerTurn;
-      const answer=protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):
-        duringLogin&&programPolicy.isQuestion(transcript)?programPolicy.loginQuestion(transcript,language):null;
+      const answer=direct||(protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):
+        duringLogin&&separateQuestion?programPolicy.loginQuestion(transcript,language):null);
       if(turn===customerTurn&&!currentCallIsTerminal()){
-        const next=duringLogin?loginCheck:
+        let next=duringLogin?loginCheck:
           pendingQuestionType==="purchase_area"&&!locationKnown?
             (language==='es'?'¿En qué ciudad y estado quiere comprar una vivienda?':'What city and state would you like to purchase a home in?'):
-            programPolicy.inboundNext(pending,programContext.state,language,transcript);
+            programPolicy.inboundNext(pending||INBOUND_GREETING,programContext.state,language,transcript);
+        if(nameSaved&&(programPolicy.nameQuestion(next)||programPolicy.nameQuestion(pending))){
+          const digits=String(call.phone||'').replace(/\D/g,'').slice(-4);
+          next=language==='es'?
+            (digits?'El número desde el que llama termina en '+digits+'. ¿Es correcto?':'¿Es correcto el número desde el que llama?'):
+            (digits?"I have the phone number you're calling from ending in "+digits+". Is that correct?":'Is the number you’re calling from correct?');
+        }
         const response=answer?'Say this verified answer once, without expanding or repeating it: '+JSON.stringify(answer)+'. ':
-          duringLogin&&programPolicy.isQuestion(transcript)?'Answer the actual sign-in question briefly before asking for confirmation. ':
+          separateQuestion?'Answer their actual question first in one or two short sentences within policy. If you cannot verify the answer, say what the team can check. ':
             transcript==='[Private financial details omitted]'?'Briefly direct the caller away from sharing financial details. ':'';
         const resume=next?'End with this exact script line: '+JSON.stringify(next):
-          'Say the actual next safe line in the existing script. If the caller interrupted an unanswered question, finish that step. Never announce a transition in place of a question.';
-        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:pendingQuestionType==="purchase_area",
+          'Then say the actual next safe line in the existing script. Resume an interrupted question only if it remains unanswered.';
+        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:pendingQuestionType==="purchase_area"&&!locationKnown,
           response:{instructions:response+resume}});
       }
       return;
@@ -9730,31 +9770,6 @@ return true;
         call_id: call.call_id,
         saved_intent: savedInboundIntent(call)
       }));
-    }
-
-    if (pendingQuestionType === "caller_name") {
-      const capturedName = normalizeInboundFullName(transcript);
-      if (capturedName.first_name && capturedName.last_name) {
-        const activeCall = (await getCallById(call.call_id)) || call;
-        const previousIntent = savedInboundIntent(activeCall);
-        const saved = await executeInboundTool(
-          activeCall,
-          "save_inbound_caller_context",
-          {
-            full_name: capturedName.full_name,
-            first_name: capturedName.first_name,
-            last_name: capturedName.last_name
-          }
-        );
-        if (saved?.success !== true) {
-          throw new Error("The caller name could not be persisted.");
-        }
-        call = (await getCallById(call.call_id)) || call;
-        refreshIntentInstructionsIfChanged(previousIntent);
-        await endLocalWaitingState("caller_name_saved");
-        requestAssistantResponse({ queueIfBusy: true });
-        return;
-      }
     }
 
     if (pendingQuestionType === "caller_email") {
@@ -10436,7 +10451,11 @@ return true;
           const duplicatePurchaseLocationQuestion =
             Boolean(programContext.state||inboundPurchaseLocationLabel(call)) &&
             programPolicy.locationQuestion(assistantTranscriptBuffer);
-          const compliance = duplicatePurchaseLocationQuestion
+          const duplicateNameQuestion=Boolean(call?.result?.first_name&&call?.result?.last_name)&&
+            programPolicy.nameQuestion(assistantTranscriptBuffer);
+          const compliance = duplicateNameQuestion
+            ? {allowed:false,code:"DUPLICATE_CALLER_NAME_QUESTION",replacement:null}
+            : duplicatePurchaseLocationQuestion
             ? {
                 allowed: false,
                 code: "DUPLICATE_PURCHASE_LOCATION_QUESTION",
@@ -10452,7 +10471,8 @@ return true;
             queuedResponseOptions = null;
             if (
               compliance.code === "UNSCRIPTED_FILLER" ||
-              compliance.code === "DUPLICATE_PURCHASE_LOCATION_QUESTION"
+              compliance.code === "DUPLICATE_PURCHASE_LOCATION_QUESTION" ||
+              compliance.code === "DUPLICATE_CALLER_NAME_QUESTION"
             ) {
               const originalOptions = activeResponseRequestOptions || {};
               const originalResponse = originalOptions.response || {};
@@ -10465,7 +10485,9 @@ return true;
                   ...originalResponse,
                   output_modalities:
                     originalResponse.output_modalities || ["audio"],
-                  instructions: duplicateLocationBlocked
+                  instructions: duplicateNameQuestion
+                    ? "The caller already gave their first and last name. Ask the exact phone confirmation question in the existing script instead."
+                    : duplicateLocationBlocked
                     ? "The caller's purchase city and state are already saved. Do not ask for either value again. Continue from the current conversation stage with only the next exact approved scripted line."
                     : [
                         originalResponse.instructions,
