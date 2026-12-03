@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { requestsDougTransfer, dougTransferNumber, inDougBusinessHours, dialDoug, transferStatus, TRANSFER_LINE } = require('../doug-transfer');
 test('recognizes a human handoff and ignores a name mention or opt-out', () => {
-  for (const words of ['uh, put Doug on the phone','I want to talk to a real person','Doug Thompson','Connect me to Douglas, please']) assert.equal(requestsDougTransfer(words),true,words);
+  for (const words of ['uh, put Doug on the phone','I want to talk to a real person','Doug Thompson',"I'm still planning to buy, but put Doug on the phone.",'Connect me to Douglas, please']) assert.equal(requestsDougTransfer(words),true,words);
   for (const words of ["Doug called me","I don't want to talk to Doug","please stop calling me"]) assert.equal(requestsDougTransfer(words),false,words);
 });
 test('enforces Eastern hours, both DST offsets, and no Sundays', () => {
