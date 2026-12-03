@@ -2347,7 +2347,7 @@ const INBOUND_TOOLS = Object.freeze([
 ]);
 
 const REALTIME_TOOLS = INBOUND_TOOLS;
-app.get('/api/v1/manager/text-practice/status',(_req,res)=>res.json({mode:'inbound',revision:programPolicy.REVISION,handoff_revision:'20261203-v1'}));
+app.get('/api/v1/manager/text-practice/status',(_req,res)=>res.json({mode:'inbound',revision:programPolicy.REVISION,handoff_revision:'20261203-v1',background_conversation_writes:true}));
 require('./text-practice').registerTextPractice({
   app, authenticateHelux, mode:'inbound', key:OPENAI_API_KEY, heluxKey:HELUX_API_KEY, model:OPENAI_REALTIME_MODEL,
   instructions:payload=>buildDaisyInboundInstructions({payload:{lead_source:'TEST',first_name:payload.first_name,state:payload.state},result:{}}),
@@ -3224,9 +3224,9 @@ function logCustomerResponseState(callId, details = {}) {
   }));
 }
 
-async function setAwaitingCustomerResponse(callId, question) {
-  const askedAt = new Date();
-  const questionType = pendingQuestionType(question.text);
+const inboundQuestionType = pendingQuestionType;
+
+async function setAwaitingCustomerResponse(callId, question, askedAt = new Date(), questionType = pendingQuestionType(question.text)) {
   await pool.query(
     `
       UPDATE ai_calls
@@ -9219,10 +9219,18 @@ mediaServer.on("connection", (twilioSocket) => {
   let customerSpeaking = false;
   let customerTurnBeganWhileAssistantSpeaking = false;
   let crmNotificationQueued = false;
+  let conversationWrites = Promise.resolve();
+  function saveConversationInBackground(write) {
+    const callId = call.call_id;
+    conversationWrites = conversationWrites.then(() => write(callId)).catch(error => {
+      console.error("Inbound conversation write failed:", error.message);
+    });
+  }
 
   async function notifyInboundCrmOnce() {
     if (!call || crmNotificationQueued) return;
     crmNotificationQueued = true;
+    await conversationWrites;
     const latestCall = (await getCallById(call.call_id)) || call;
     await notifyHelux(latestCall);
   }
@@ -9299,6 +9307,7 @@ mediaServer.on("connection", (twilioSocket) => {
     if (!call) return Promise.resolve(null);
     if (disconnectPersistencePromise) return disconnectPersistencePromise;
     disconnectPersistencePromise = (async () => {
+      await conversationWrites;
       await mergeCallResult(call.call_id, {
         call_status: "disconnected",
         disconnect_reason: reason,
@@ -9551,28 +9560,30 @@ return true;
     }, 8000);
   }
 
-  async function captureAssistantQuestion(transcript) {
+  function captureAssistantQuestion(transcript) {
     if (activeResponsePreservesQuestion) return;
     const question = extractPrimaryQuestion(transcript);
     if (!question) return;
-    const state = await setAwaitingCustomerResponse(call.call_id, question);
+    const askedAt = new Date();
+    const type = inboundQuestionType(question.text);
     awaitingCustomerResponse = true;
-    pendingQuestionType = state.pending_question_type;
-    pendingQuestionText = state.pending_question_text;
-    questionAskedAt = state.question_asked_at;
+    pendingQuestionType = type;
+    pendingQuestionText = question.text;
+    questionAskedAt = askedAt.toISOString();
     responseReminderCount = 0;
     queuedResponseOptions = null;
+    saveConversationInBackground(id => setAwaitingCustomerResponse(id, question, askedAt, type));
     scheduleSilenceReminder();
   }
 
-  async function endLocalWaitingState(reason) {
+  function endLocalWaitingState(reason) {
     cancelSilenceReminder();
-    await clearAwaitingCustomerResponse(call.call_id, reason);
     awaitingCustomerResponse = false;
     pendingQuestionType = null;
     pendingQuestionText = null;
     questionAskedAt = null;
     responseReminderCount = 0;
+    saveConversationInBackground(id => clearAwaitingCustomerResponse(id, reason));
   }
 
   const audioGate=programPolicy.createAudioGate(payload=>{
@@ -9656,7 +9667,7 @@ return true;
       }
     }
     if (dougHandoffAttempted && (await getCallById(call.call_id))?.result?.doug_callback_pending) {
-      await endLocalWaitingState("doug_callback");
+      endLocalWaitingState("doug_callback");
       requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,response:{
         instructions:"Only book the callback from Doug. Do not return to the intake. Tomorrow means the next calendar day in Eastern time. Ask only for missing time details. Once the caller gives an exact future time Monday–Saturday 8 AM–8 PM Eastern (8 PM exclusive), use create_inbound_follow_up with follow_up_reason doug_callback and the caller's chosen date, time and timezone. If they decline, use follow_up_declined true. Say it is booked only if the tool confirms success; then close politely."
       }});
@@ -9731,14 +9742,16 @@ return true;
     const reportedName=programPolicy.callerName(transcript,{expected:customerTurn===1||pendingQuestionType==="caller_name"});
     if(reportedName){
       const capturedName=normalizeInboundFullName(reportedName);
-      const activeCall=(await getCallById(call.call_id))||call;
-      const saved=await executeInboundTool(activeCall,"save_inbound_caller_context",{
-        full_name:capturedName.full_name,first_name:capturedName.first_name,last_name:capturedName.last_name
-      });
-      if(!saved?.success)throw new Error("The caller name could not be persisted.");
-      call=(await getCallById(call.call_id))||call;
+      const name = {full_name:capturedName.full_name,first_name:capturedName.first_name,last_name:capturedName.last_name};
+      const snapshot = call;
+      call = {...call,result:{...call.result,...name}};
       refreshActiveRealtimeInstructions();
-      if(pendingQuestionType==="caller_name")await endLocalWaitingState("caller_name_saved");
+      saveConversationInBackground(async id => {
+        const activeCall=(await getCallById(id))||snapshot;
+        const saved=await executeInboundTool(activeCall,"save_inbound_caller_context",name);
+        if(!saved?.success)throw new Error("The caller name could not be persisted.");
+      });
+      if(pendingQuestionType==="caller_name")endLocalWaitingState("caller_name_saved");
     }
     const nameSaved=Boolean(call?.result?.first_name&&call?.result?.last_name);
     const direct=programPolicy.directAnswer(transcript,programContext);
@@ -9800,7 +9813,7 @@ return true;
         }
         call = (await getCallById(call.call_id)) || call;
         refreshIntentInstructionsIfChanged(previousIntent);
-        await endLocalWaitingState("caller_email_saved");
+        endLocalWaitingState("caller_email_saved");
         requestAssistantResponse({ queueIfBusy: true });
         return;
       }
@@ -9852,7 +9865,7 @@ return true;
         }
         call = (await getCallById(call.call_id)) || call;
         refreshActiveRealtimeInstructions();
-        await endLocalWaitingState(`${pendingQuestionType}_saved`);
+        endLocalWaitingState(`${pendingQuestionType}_saved`);
         requestAssistantResponse({ queueIfBusy: true });
         return;
       }
@@ -9904,7 +9917,7 @@ return true;
       }
 
       refreshActiveRealtimeInstructions();
-      await endLocalWaitingState("purchase_area_confirmed");
+      endLocalWaitingState("purchase_area_confirmed");
       if (sessionCallPhase === "INBOUND") {
         requestAssistantResponse({
           queueIfBusy: true,
@@ -9943,7 +9956,7 @@ return true;
             : {})
         });
         call = (await getCallById(call.call_id)) || call;
-        await endLocalWaitingState("explicit_professional_yes_no_answer");
+        endLocalWaitingState("explicit_professional_yes_no_answer");
         requestAssistantResponse({
   queueIfBusy: true,
   response: {
@@ -9957,7 +9970,7 @@ return true;
     }
 
     if (customerRequestedMoreTime(transcript)) {
-      await endLocalWaitingState("customer_requested_more_time");
+      endLocalWaitingState("customer_requested_more_time");
       requestAssistantResponse({
         queueIfBusy: true,
         response: {
@@ -10024,7 +10037,7 @@ return true;
       pendingQuestionAcceptsAffirmative &&
       affirmativeCustomerResponse(transcript)
     ) {
-      await endLocalWaitingState("affirmative_customer_answer");
+      endLocalWaitingState("affirmative_customer_answer");
       requestAssistantResponse({ queueIfBusy: true });
       return;
     }
@@ -10046,7 +10059,7 @@ return true;
       return;
     }
 
-    await endLocalWaitingState("meaningful_completed_customer_answer");
+    endLocalWaitingState("meaningful_completed_customer_answer");
     if (suspendedQuestionState) {
       const suspended = suspendedQuestionState;
       suspendedQuestionState = null;
@@ -10240,6 +10253,7 @@ return true;
     if (terminalActionSucceeded) {
       normalCompletionPersistenceInProgress = true;
       try {
+        await conversationWrites;
         await pool.query(
         `
           UPDATE ai_calls
@@ -10645,11 +10659,12 @@ return true;
             assistantTranscriptBuffer = event.transcript;
           }
           if (!assistantTranscriptSaved) {
-            await appendTranscript(call.call_id, "assistant", event.transcript);
+            const words = event.transcript;
+            saveConversationInBackground(id => appendTranscript(id, "assistant", words));
             assistantTranscriptSaved = true;
           }
           if (!questionCapturedForResponse) {
-            await captureAssistantQuestion(event.transcript);
+            captureAssistantQuestion(event.transcript);
             questionCapturedForResponse = Boolean(
               extractPrimaryQuestion(event.transcript)
             );
@@ -10668,7 +10683,8 @@ return true;
           if (handledUserTurns.has(turnKey)) return;
           handledUserTurns.add(turnKey);
           event.transcript=programPolicy.redactCaller(event.transcript);
-          await appendTranscript(call.call_id, "lead", event.transcript);
+          const words = event.transcript;
+          saveConversationInBackground(id => appendTranscript(id, "lead", words));
           pendingCustomerTranscripts.push(cleanText(event.transcript, 8000));
           pendingTranscriptWasWhileAssistantSpeaking =
             pendingTranscriptWasWhileAssistantSpeaking ||
@@ -10732,15 +10748,12 @@ return true;
           responseCreatePending = false;
           assistantResponseFinished = true;
           if (!assistantTranscriptSaved && assistantTranscriptBuffer) {
-            await appendTranscript(
-              call.call_id,
-              "assistant",
-              assistantTranscriptBuffer
-            );
+            const words = assistantTranscriptBuffer;
+            saveConversationInBackground(id => appendTranscript(id, "assistant", words));
             assistantTranscriptSaved = true;
           }
           if (!questionCapturedForResponse && assistantTranscriptBuffer) {
-            await captureAssistantQuestion(assistantTranscriptBuffer);
+            captureAssistantQuestion(assistantTranscriptBuffer);
             questionCapturedForResponse = Boolean(
               extractPrimaryQuestion(assistantTranscriptBuffer)
             );
