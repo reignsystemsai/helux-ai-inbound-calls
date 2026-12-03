@@ -9482,6 +9482,8 @@ mediaServer.on("connection", (twilioSocket) => {
       if (options.queueIfBusy === true) queuedResponseOptions = { ...options };
       return false;
     }
+    if(programContext.language==="es")options={...options,response:{...options.response,
+      instructions:"For the rest of this call respond only in Spanish. Translate the approved line faithfully without adding questions or changing its order. "+(options.response?.instructions||"Follow the existing script and safety rules.").replace("Say exactly:","Translate the following faithfully into Spanish:")}};
     const instruction = String(options.response?.instructions || "").trim();
     if (instruction && lastResponseAtTurn === customerTurn && instruction === lastResponseInstruction) return false;
     responseCreatePending = true;
@@ -9599,13 +9601,14 @@ return true;
     sendToTwilio({event:"media",streamSid,media:{payload}});
     sendMark();
   });
-  const programContext={questions:0,state:null};
+  const programContext={questions:0,state:null,language:"en"};
   async function processCompletedCustomerTranscript(
     transcript,
     beganWhileAssistantSpeaking = false
   ) {
     if (currentCallIsTerminal() || dougHandoffPending || dougMediaRedirecting) return;
     customerTurn++;
+    if(programPolicy.spanish(transcript))programContext.language="es";
     transcript=programPolicy.redactCaller(transcript);
     if (requestsDougTransfer(transcript)) {
       if (dougHandoffAttempted) return;
@@ -9631,7 +9634,7 @@ return true;
             if (streamSid) sendToTwilio({event:"clear",streamSid});
 
             await twilioClient.calls(call.twilio_call_sid).update({
-              twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href,answerCallback:answer.href})
+              twiml: dialDoug(new twilio.twiml.VoiceResponse(), {target,callerId:TWILIO_FROM_NUMBER,action:action.href,answerCallback:answer.href,language:programContext.language})
             });
           } catch {
             dougMediaRedirecting = false;
@@ -9710,16 +9713,20 @@ return true;
     programContext.state=programPolicy.stateOf(transcript)||programContext.state||
       programPolicy.stateOf(inboundPurchaseLocationLabel(call))||programPolicy.stateOf(call?.payload?.state);
     const protectedTurn=programPolicy.programIntent(transcript);
-    if (protectedTurn || transcript==='[Private financial details omitted]') {
+    const pending=pendingQuestionText;
+    const duringLogin=/\b(?:PREPHUB|sign.in|log.in|inicio de sesi[oó]n)\b/i.test(pending||'')&&
+      /\b(?:email|correo|link|enlace)\b/i.test(pending||'');
+    if (protectedTurn || transcript==='[Private financial details omitted]' || programPolicy.isQuestion(transcript)&&duringLogin) {
       const turn=customerTurn;
-      const pending=pendingQuestionText;
-      const reply=text=>requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:true,
-        response:{instructions:'Say exactly: '+JSON.stringify(text)+' Then stop and listen.'}});
-      if (protectedTurn==='program' && programContext.questions<2 && programContext.state)
-        reply('Let me look that up for you, just give me one moment.');
-      const answer=protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):programPolicy.TEAM;
-      if(turn===customerTurn&&!currentCallIsTerminal()&&answer){
-        reply(answer+(pending&&!programPolicy.blocksSpeech(pending)&&!answer.endsWith('?')?' '+pending:''));
+      const answer=protectedTurn?await programPolicy.programTurn(transcript,programContext,HELUX_API_KEY):
+        duringLogin?programPolicy.LOGIN_ANSWER[programContext.language]:null;
+      if(turn===customerTurn&&!currentCallIsTerminal()){
+        const response=answer?'Start with this brief, verified answer: '+JSON.stringify(answer)+'. ':
+          'Briefly direct the caller away from sharing financial details. ';
+        const resume=duringLogin?'Then return to the same PREPHUB login step and give just the existing instruction.':
+          'Then continue the NEXT applicable safe step in the current inbound script, in its original order. Do not replay the previous question, add a question, treat a general question as a completed answer, or ask again for the caller’s state.';
+        requestAssistantResponse({allowWhileAwaiting:true,queueIfBusy:true,preservePendingQuestion:duringLogin,
+          response:{instructions:response+resume}});
       }
       return;
     }
