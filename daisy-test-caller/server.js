@@ -169,6 +169,9 @@ wss.on('connection', twilioWs => {
       const persona = pick(p.persona) || personas[0];
       item = calls.get(callSid) || record(callSid, persona, p.mode || 'answer');
       timer = setTimeout(() => finish('time_limit'), LIMIT * 1000);
+      // Record both sides so the owner can listen afterward (Twilio console → Call Recordings).
+      if (client) client.calls(callSid).recordings.create({ recordingChannels: 'dual' })
+        .then(r => { item.recordingSid = r.sid; }).catch(error => log('record_error', { callSid, message: error.message }));
       openAi(persona, p.mode || 'answer');
     } else if (m.event === 'media') toAi({ type: 'input_audio_buffer.append', audio: m.media.payload });
     else if (m.event === 'stop') finish('daisy');

@@ -74,9 +74,11 @@ export const callerOpeners = {
   voicemail: 'Hi, I\'m returning a call, is anyone there?'
 };
 
+// Personas are written for "Jordan"; on the call they use the test lead's real first name.
+const NAME = process.env.LEAD_NAME || 'Doug';
 export function instructionsFor(persona, mode) {
   const how = mode === 'answer'
     ? 'Daisy is calling you. You just picked up the phone.'
     : `You are calling the DPA Help Center. When someone answers, start with: "${callerOpeners[persona.id] || 'Hi, I have a question about down payment help.'}"`;
-  return `${base}\n\n${how}\n\nYour character: ${persona.behavior}`;
+  return `${base}\n\n${how}\n\nYour character: ${persona.behavior}`.replace(/Jordan/g, NAME);
 }
