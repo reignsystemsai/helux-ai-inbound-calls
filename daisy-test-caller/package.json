@@ -1,0 +1,8 @@
+{
+  "name": "daisy-test-caller",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js", "test": "node --test" },
+  "dependencies": { "express": "^5.1.0", "twilio": "^5.7.2", "ws": "^8.18.3" }
+}
