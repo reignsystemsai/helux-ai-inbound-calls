@@ -22,7 +22,8 @@ const LIMIT = Number(env.CALL_LIMIT_SECONDS || 90);
 const client = env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN ? twilio(env.TWILIO_ACCOUNT_SID, env.TWILIO_AUTH_TOKEN) : null;
 
 const calls = new Map();          // callSid -> record
-let nextAnswer = 0;               // rotates personas for calls Daisy places to us
+let nextAnswer = 0;
+let queue = [];                   // persona ids to answer Daisy's next calls, in order               // rotates personas for calls Daisy places to us
 
 const record = (callSid, persona, mode) => {
   const item = { callSid, mode, persona: persona.id, title: persona.title, startedAt: new Date().toISOString(),
@@ -62,8 +63,9 @@ app.get('/health', (_req, res) => res.json({ ok: true, model: MODEL, voice: VOIC
 // Daisy calls the test number -> next persona answers.
 app.post('/twilio/answer', (req, res) => {
   if (!twilioSigned(req)) return res.status(403).send('forbidden');
-  const persona = personas[nextAnswer % personas.length];
-  nextAnswer++;
+  const queued = queue.length ? pick(queue.shift()) : null;
+  const persona = queued || personas[nextAnswer % personas.length];
+  if (!queued) nextAnswer++;
   record(req.body.CallSid, persona, 'answer');
   log('answer', { callSid: req.body.CallSid, from: req.body.From, persona: persona.id });
   res.type('text/xml').send(streamTwiml('answer', persona.id));
@@ -92,6 +94,16 @@ app.post('/admin/next', admin, (req, res) => {
   nextAnswer = index;
   res.json({ ok: true, next: personas[index].id });
 });
+
+// Admin: line up personas to answer Daisy's next calls, in order.
+app.post('/admin/queue', admin, (req, res) => {
+  const ids = Array.isArray(req.body.personas) ? req.body.personas : [];
+  const bad = ids.filter(id => !pick(id));
+  if (bad.length) return res.status(400).json({ error: 'unknown persona', bad });
+  queue = ids.slice();
+  res.json({ ok: true, queue });
+});
+app.get('/admin/queue', admin, (_req, res) => res.json({ queue }));
 
 // Admin: dial Daisy's inbound line as a persona.
 app.post('/admin/call-daisy', admin, async (req, res) => {
