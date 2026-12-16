@@ -80,5 +80,8 @@ export function instructionsFor(persona, mode) {
   const how = mode === 'answer'
     ? 'Daisy is calling you. You just picked up the phone.'
     : `You are calling the DPA Help Center. When someone answers, start with: "${callerOpeners[persona.id] || 'Hi, I have a question about down payment help.'}"`;
-  return `${base}\n\n${how}\n\nYour character: ${persona.behavior}`.replace(/Jordan/g, NAME);
+  // All real DPA Help Center leads live in Florida or Georgia; alternate so both get tested.
+  const index = personas.indexOf(persona);
+  const home = index % 2 ? 'You live in Atlanta, Georgia and want to buy your first home in Georgia.' : 'You live in Orlando, Florida and want to buy your first home in Florida.';
+  return `${base}\n${home} Never say you are buying in any other state.\n\n${how}\n\nYour character: ${persona.behavior}`.replace(/Jordan/g, NAME);
 }
