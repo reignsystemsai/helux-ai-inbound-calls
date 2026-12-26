@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { assistanceLine, blocksSpeech, isDpaLink } = require("../program-policy");
 
 test("the inbound script never asks callers to explain their reason again", () => {
   const serverSource = fs.readFileSync(
@@ -25,7 +26,7 @@ test("the inbound script never asks callers to explain their reason again", () =
   ));
 });
 
-test("home price and purchase timeframe answers have explicit save instructions", () => {
+test("the inbound assistance script asks for purchase timeframe and leaves home prices to the secure site", () => {
   const serverSource = fs.readFileSync(
     path.join(__dirname, "..", "server.js"),
     "utf8"
@@ -33,8 +34,9 @@ test("home price and purchase timeframe answers have explicit save instructions"
 
   assert.match(
     serverSource,
-    /About how much are the homes you're considering\?[\s\S]{0,160}Save estimated_home_price/
+    /Do not give a dollar example or ask for a home price\. Then ask:/
   );
+  assert.equal(blocksSpeech("What is your purchase price?"), true);
   assert.match(
     serverSource,
     /How soon would you like to become a homeowner\?[\s\S]{0,160}Save the exact answer as homebuying_timeline/
@@ -90,24 +92,25 @@ test("saved purchase location prevents a repeated city and state question", () =
   );
 });
 
-test("the assistance maximum can be spoken only once per call", () => {
-  const serverSource = fs.readFileSync(
-    path.join(__dirname, "..", "server.js"),
-    "utf8"
-  );
+test("current assistance replies allow qualified state amounts and block repeated or unqualified amounts", () => {
+  assert.equal(blocksSpeech(assistanceLine("FL")), false);
+  assert.equal(blocksSpeech(assistanceLine("GA", "es")), false);
+  assert.equal(blocksSpeech("Up to $35,000 in Florida and $35,000 for those who qualify."), true);
+  assert.equal(blocksSpeech("Georgia offers up to $12,500."), true);
+});
 
-  assert.match(
-    serverSource,
-    /function inboundAssistanceMaximumStateInstruction[\s\S]{0,1200}Do not repeat that amount or statement again/
-  );
-  assert.match(
-    serverSource,
-    /assistanceMaximumMentioned[\s\S]{0,1200}assistance_maximum_mentioned: true/
-  );
-  assert.match(
-    serverSource,
-    /duplicateAssistanceMaximum[\s\S]{0,1000}DUPLICATE_ASSISTANCE_MAXIMUM/
-  );
+test("the application handoff uses the direct DPA page and requests SMS permission before sending", () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
+  const applicationDefault = serverSource.match(/process\.env\.DPA_APPLICATION_URL \|\| "([^"]+)"/)?.[1];
+
+  assert.equal(isDpaLink(applicationDefault), true);
+  assert.equal(new URL(applicationDefault).pathname, "/application/");
+
+  const sendStart = serverSource.indexOf('if (name === "send_resource_link") {');
+  const sendBlock = serverSource.slice(sendStart, serverSource.indexOf('if (name === "create_specialist_handoff") {', sendStart));
+  assert.ok(sendBlock.includes("safeArgs.consent_confirmed !== true"));
+  assert.ok(sendBlock.indexOf("safeArgs.consent_confirmed") < sendBlock.indexOf("twilioClient.messages.create"));
+  assert.ok(sendBlock.includes("programPolicy.isDpaLink(resource.url)"));
 });
 
 test("the approved readiness script stays intact while live policy blocks collecting financial details", () => {

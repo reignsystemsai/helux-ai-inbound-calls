@@ -690,7 +690,7 @@ const OUTBOUND_LOOKUP_API_KEY = cleanText(
 );
 
 const DPA_APPLICATION_URL =
-  process.env.DPA_APPLICATION_URL || "https://dpahelpcenter.com";
+  process.env.DPA_APPLICATION_URL || "https://www.dpahelpcenter.com/application/";
 const DTI_CALCULATOR_URL =
   process.env.DTI_CALCULATOR_URL || "https://www.dpahelpcenter.com/dti";
 const PREPHUB_URL =
