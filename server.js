@@ -8863,8 +8863,23 @@ app.get(
   }
 );
 
+// The new Daisy answers when she is switched on for this caller. If that can't be checked in time, this line answers as always.
+const NEW_LINE = "https://helux-ai-workforce.onrender.com/api/v1/inbound-call/incoming";
+async function newDaisyAnswers(from) {
+  try {
+    const r = await fetch("https://fklchtsxahepzfzgcqdp.supabase.co/functions/v1/inbound-call", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "route", from: String(from || "") }), signal: AbortSignal.timeout(2500) });
+    return r.ok && (await r.json())?.new === true;
+  } catch { return false; }
+}
+
 app.post("/api/v1/twilio/inbound", async (req, res, next) => {
   try {
+    if (req.query.line !== "old" && await newDaisyAnswers(req.body.From)) {
+      const handOver = new twilio.twiml.VoiceResponse();
+      handOver.redirect({ method: "POST" }, NEW_LINE);
+      return res.type("text/xml").send(handOver.toString());
+    }
     const callerPhone = normalizePhone(req.body.From);
     const calledNumber = normalizePhone(req.body.To) || cleanText(req.body.To, 50);
     const twilioCallSid = cleanText(req.body.CallSid, 80);
