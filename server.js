@@ -8863,8 +8863,8 @@ app.get(
   }
 );
 
-// The new Daisy answers when she is switched on for this caller. If that can't be checked in time, this line answers as always.
-const NEW_LINE = "https://helux-ai-workforce.onrender.com/api/v1/inbound-call/incoming";
+// The phone menu and the new Daisy answer when she is switched on for this caller. If that can't be checked in time, this line answers as always.
+const NEW_LINE = "https://helux-ai-workforce.onrender.com/api/v1/inbound-menu";
 async function newDaisyAnswers(from) {
   try {
     const r = await fetch("https://fklchtsxahepzfzgcqdp.supabase.co/functions/v1/inbound-call", { method: "POST",
